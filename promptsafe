@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""promptsafe: keep what you type into Claude Code safe from crashes and power cuts.
+
+  promptsafe run claude [args]   run claude, logging every keystroke to disk
+  promptsafe                     show the last unsent prompt and copy it to the clipboard
+  promptsafe -l                  list recent unsent / cleared prompts
+"""
+import fcntl, os, select, signal, subprocess, sys, termios, time, tty
+from datetime import datetime
+
+LOG_DIR = os.path.expanduser("~/.claude/promptsafe")
+KEEP_DAYS = 14
+
+
+# ---------- recording ----------
+
+def run(argv):
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for name in os.listdir(LOG_DIR):
+        p = os.path.join(LOG_DIR, name)
+        if os.path.getmtime(p) < cutoff:
+            os.remove(p)
+    path = os.path.join(LOG_DIR, datetime.now().strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}.keys")
+    log = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+
+    master, slave = os.openpty()
+    interactive = os.isatty(0)
+
+    def resize(*_):
+        if interactive:
+            try:
+                fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+            except OSError:
+                pass
+
+    resize()  # size the pty before the child starts, so it never sees 0x0
+    pid = os.fork()
+    if pid == 0:
+        os.close(master)
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        for fd in (0, 1, 2):
+            os.dup2(slave, fd)
+        os.close(slave)
+        try:
+            os.execvp(argv[0], argv)
+        except OSError as e:
+            os.write(2, f"promptsafe: cannot run {argv[0]}: {e}\n".encode())
+            os._exit(127)
+    os.close(slave)
+    signal.signal(signal.SIGWINCH, resize)
+
+    old = termios.tcgetattr(0) if interactive else None
+    if interactive:
+        tty.setraw(0)
+    dirty, last_sync, stdin_open = False, 0.0, True
+    # shortcut: Ctrl+Z inside claude stops it inside our pty and the wrapper waits; use /exit instead.
+    try:
+        while True:
+            fds = [master] + ([0] if stdin_open else [])
+            ready, _, _ = select.select(fds, [], [], 1.0)
+            if 0 in ready:
+                data = os.read(0, 65536)
+                if not data:
+                    stdin_open = False
+                else:
+                    os.write(log, data)
+                    dirty = True
+                    while data:
+                        data = data[os.write(master, data):]
+            if master in ready:
+                try:
+                    out = os.read(master, 65536)
+                except OSError:  # EIO: child closed the pty
+                    break
+                if not out:
+                    break
+                while out:
+                    out = out[os.write(1, out):]
+            # F_FULLFSYNC (not plain fsync) is what survives a power cut on macOS; at most once a second
+            if dirty and time.time() - last_sync >= 1.0:
+                fcntl.fcntl(log, fcntl.F_FULLFSYNC)
+                dirty, last_sync = False, time.time()
+    finally:
+        if old is not None:
+            termios.tcsetattr(0, termios.TCSADRAIN, old)
+        fcntl.fcntl(log, fcntl.F_FULLFSYNC)
+        os.close(log)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)
+
+
+# ---------- reconstruction ----------
+
+def segments(text):
+    """Replay keystrokes into prompts. Returns [(how_it_ended, text)], how: sent | cleared | unsent."""
+    # shortcut: Up/Down (history recall, moving between lines) are not modelled; text typed after them is still kept.
+    out, buf, pos, i, n = [], [], 0, 0, len(text)
+
+    def end(how):
+        nonlocal buf, pos
+        s = "".join(buf)
+        if s.strip():
+            out.append((how, s))
+        buf, pos = [], 0
+
+    def insert(s):
+        nonlocal pos
+        buf[pos:pos] = list(s)
+        pos += len(s)
+
+    def line_start():
+        j = pos
+        while j > 0 and buf[j - 1] != "\n":
+            j -= 1
+        return j
+
+    while i < n:
+        c = text[i]
+        if text.startswith("\x1b[200~", i):  # bracketed paste
+            j = text.find("\x1b[201~", i)
+            j = n if j < 0 else j
+            insert(text[i + 6:j].replace("\r\n", "\n").replace("\r", "\n"))
+            i = j + 6
+            continue
+        if c == "\x1b":
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "[":  # CSI: params then a final byte 0x40-0x7e
+                j = i + 2
+                while j < n and not ("\x40" <= text[j] <= "\x7e"):
+                    j += 1
+                seq = text[i + 2:j + 1]
+                if seq == "D":
+                    pos = max(0, pos - 1)
+                elif seq == "C":
+                    pos = min(len(buf), pos + 1)
+                elif seq in ("H", "1~"):
+                    pos = line_start()
+                elif seq in ("F", "4~"):
+                    while pos < len(buf) and buf[pos] != "\n":
+                        pos += 1
+                elif seq == "3~" and pos < len(buf):
+                    del buf[pos]
+                elif seq in ("13;2u", "13;3u"):  # Shift/Option+Enter as CSI-u
+                    insert("\n")
+                i = j + 1
+            elif nxt in ("\r", "\n"):  # Option+Enter: newline
+                insert("\n")
+                i += 2
+            elif nxt == "O":  # SS3 arrows/function keys
+                i += 3
+            elif nxt and nxt != "\x1b":  # Alt+key
+                i += 2
+            else:  # lone Esc
+                i += 1
+            continue
+        if c in "\r\n":
+            if pos > 0 and buf[pos - 1] == "\\":  # backslash+Enter: newline in Claude Code
+                buf[pos - 1] = "\n"
+            else:
+                end("sent")
+        elif c in "\x7f\x08":
+            if pos > 0:
+                pos -= 1
+                del buf[pos]
+        elif c == "\x03":
+            end("cleared")
+        elif c == "\x15":  # Ctrl+U: delete to start of line
+            j = line_start()
+            del buf[j:pos]
+            pos = j
+        elif c == "\x17":  # Ctrl+W: delete previous word
+            j = pos
+            while j > 0 and buf[j - 1].isspace():
+                j -= 1
+            while j > 0 and not buf[j - 1].isspace():
+                j -= 1
+            del buf[j:pos]
+            pos = j
+        elif c == "\x01":
+            pos = line_start()
+        elif c == "\x05":
+            while pos < len(buf) and buf[pos] != "\n":
+                pos += 1
+        elif c >= " " or c == "\t":
+            insert(c)
+        i += 1
+    end("unsent")
+    return out
+
+
+def recent(limit):
+    """Newest-first [(log_mtime, how, text)] of prompts that never got sent."""
+    if not os.path.isdir(LOG_DIR):
+        return []
+    logs = sorted((os.path.join(LOG_DIR, f) for f in os.listdir(LOG_DIR) if f.endswith(".keys")),
+                  key=os.path.getmtime, reverse=True)
+    found = []
+    for p in logs:
+        with open(p, "rb") as f:
+            segs = segments(f.read().decode("utf-8", "replace"))
+        when = datetime.fromtimestamp(os.path.getmtime(p))
+        found += [(when, how, s) for how, s in reversed(segs) if how != "sent"]
+        if len(found) >= limit:
+            break
+    return found[:limit]
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] == "run":
+        if len(args) < 2:
+            sys.exit("usage: promptsafe run <command> [args]")
+        sys.exit(run(args[1:]))
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return
+    if args and args[0] == "-l":
+        items = recent(15)
+        if not items:
+            print("Nothing saved yet.")
+        for k, (when, how, s) in enumerate(items, 1):
+            preview = " ".join(s.split())
+            print(f"{k:>2}. {when:%b %d %H:%M}  [{how}]  {preview[:90]}{'…' if len(preview) > 90 else ''}")
+        if items:
+            print("\npromptsafe <number>  to copy one")
+        return
+    pick = int(args[0]) if args and args[0].isdigit() else 1
+    items = recent(pick)
+    if len(items) < pick:
+        sys.exit("Nothing saved yet." if not items else f"Only {len(items)} saved.")
+    when, how, s = items[pick - 1]
+    print(s)
+    subprocess.run(["pbcopy"], input=s.encode())
+    print(f"\n— {how}, last typed {when:%b %d %H:%M}. Copied to clipboard.", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
